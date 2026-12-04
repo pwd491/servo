@@ -26,7 +26,7 @@ use crate::containing_block::ContainingBlock;
 use crate::context::LayoutContext;
 use crate::dom_traversal::{Contents, NodeAndStyleInfo};
 use crate::formatting_contexts::IndependentFormattingContext;
-use crate::fragment_tree::{BoxFragment, CollapsedMargin};
+use crate::fragment_tree::{BoxFragment, CollapsedMargin, WithLogicalRect};
 use crate::geom::{LogicalRect, LogicalSides, LogicalVec2};
 use crate::positioned::{PositioningContext, relative_adjustement};
 use crate::style_ext::{DisplayInside, PaddingBorderMargin};
@@ -902,7 +902,7 @@ impl FloatBox {
         layout_context: &LayoutContext,
         positioning_context: &mut PositioningContext,
         containing_block: &ContainingBlock,
-    ) -> BoxFragment {
+    ) -> WithLogicalRect<BoxFragment> {
         positioning_context.layout_maybe_position_relative_fragment(
             layout_context,
             containing_block,
@@ -1127,16 +1127,12 @@ impl SequentialLayoutState {
             block: new_position_in_bfc.block - block_start_of_containing_block_in_bfc,
         };
 
-        let rect = LogicalRect {
+        LogicalRect {
             start_corner: new_position_in_containing_block,
             size: LogicalVec2::from_physical_size(
                 &box_fragment.content_rect().size,
                 container_writing_mode,
             ),
-        };
-        box_fragment
-            .base
-            .set_rect(rect.as_physical_deprecated(containing_block));
-        rect
+        }
     }
 }

@@ -37,7 +37,6 @@ use script_bindings::js::{
 use script_bindings::num::Finite;
 use script_bindings::reflector::DomObject;
 use script_bindings::settings_stack::run_a_script;
-use servo_base::Epoch;
 use servo_base::generic_channel::{self, GenericOneshotSender, GenericSend, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_config::pref;
@@ -80,6 +79,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
 use crate::dom::document::Document;
 use crate::dom::domrect::DOMRect;
 use crate::dom::element::Element;
@@ -1387,6 +1387,24 @@ pub(crate) fn handle_get_active_element(
         .unwrap();
 }
 
+pub(crate) fn handle_get_computed_label(
+    cx: &mut JSContext,
+    documents: &DocumentCollection,
+    pipeline: PipelineId,
+    node_id: String,
+    reply: GenericSender<Result<String, ErrorStatus>>,
+) {
+    if !pref!(accessibility_enabled) {
+        return reply.send(Err(ErrorStatus::UnsupportedOperation)).unwrap();
+    }
+    reply
+        .send(
+            get_known_element(documents, pipeline, node_id)
+                .map(|element| element.get_computed_label(cx)),
+        )
+        .unwrap();
+}
+
 pub(crate) fn handle_get_computed_role(
     cx: &mut JSContext,
     documents: &DocumentCollection,
@@ -1399,14 +1417,8 @@ pub(crate) fn handle_get_computed_role(
     }
     reply
         .send(
-            get_known_element(documents, pipeline, node_id).map(|element| {
-                let document = element.upcast::<Node>().owner_doc();
-                let window = document.window();
-                window
-                    .layout()
-                    .set_accessibility_active(true, Epoch::default());
-                element.get_computed_role(cx).map(String::from)
-            }),
+            get_known_element(documents, pipeline, node_id)
+                .map(|element| element.get_computed_role(cx)),
         )
         .unwrap();
 }
@@ -1725,7 +1737,6 @@ pub(crate) fn handle_get_name(
 }
 
 pub(crate) fn handle_get_attribute(
-    cx: &mut JSContext,
     documents: &DocumentCollection,
     pipeline: PipelineId,
     node_id: String,
@@ -1736,14 +1747,14 @@ pub(crate) fn handle_get_attribute(
         .send(
             get_known_element(documents, pipeline, node_id).map(|element| {
                 if is_boolean_attribute(&name) {
-                    if element.HasAttribute(cx, DOMString::from(name)) {
+                    if element.HasAttribute(DOMString::from(name)) {
                         Some(String::from("true"))
                     } else {
                         None
                     }
                 } else {
                     element
-                        .GetAttribute(cx, DOMString::from(name))
+                        .GetAttribute(DOMString::from(name))
                         .map(String::from)
                 }
             }),
@@ -1807,7 +1818,8 @@ pub(crate) fn handle_get_css(
                 String::from(
                     window
                         .GetComputedStyle(cx, &element, None)
-                        .GetPropertyValue(DOMString::from(name)),
+                        .upcast::<CSSStyleDeclaration>()
+                        .GetPropertyValue(cx.no_gc(), DOMString::from(name)),
                 )
             }),
         )
@@ -1833,7 +1845,13 @@ pub(crate) fn handle_get_url(
 /// <https://w3c.github.io/webdriver/#dfn-mutable-form-control-element>
 fn element_is_mutable_form_control(element: &Element) -> bool {
     if let Some(input_element) = element.downcast::<HTMLInputElement>() {
-        input_element.is_mutable() &&
+        // https://w3c.github.io/webdriver/#dfn-read-only
+        // > An element is to be considered read only if it is
+        // > an input element whose readonly attribute is set.
+        //
+        // That's why we don't use `is_mutable` here, since that also takes into
+        // account whether readonly applies, which webdriver should not consider.
+        !(input_element.ReadOnly() || input_element.is_form_element_disabled()) &&
             matches!(
                 *input_element.input_type(),
                 InputType::Text(_) |

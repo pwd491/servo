@@ -34,6 +34,7 @@ use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::codegen::GenericBindings::DocumentTypeBinding::DocumentTypeMethods;
 use script_bindings::codegen::GenericBindings::ElementBinding::ElementMethods;
 use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
+use script_bindings::codegen::GenericBindings::HTMLButtonElementBinding::HTMLButtonElementMethods;
 use script_bindings::codegen::GenericBindings::ProcessingInstructionBinding::ProcessingInstructionMethods;
 use script_bindings::codegen::InheritTypes::{DocumentFragmentTypeId, TextTypeId};
 use script_bindings::domstring::TracedDOMString;
@@ -1692,13 +1693,12 @@ impl Node {
     ) -> Fallible<Option<DomRoot<Element>>> {
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
-        let document_url = self.owner_document().url().get_arc();
+        let document = self.owner_document();
+        let document_url = document.url().get_arc();
 
         // If there are any duplicate ids, their targets may need to be updated in the id map before
         // layout runs, so that the map can gather their elements in DOM order.
-        self.owner_document()
-            .id_map()
-            .resolve_all(no_gc, self.owner_doc().upcast());
+        document.id_map().resolve_all(no_gc, document.upcast());
 
         // SAFETY: traced_node is unrooted, but we have a reference to "self" so it won't be freed.
         let traced_node = Dom::from_ref(self);
@@ -1722,13 +1722,12 @@ impl Node {
     ) -> Fallible<DomRoot<NodeList>> {
         // > The querySelectorAll(selectors) method steps are to return the static result of running scope-match
         // > a selectors string selectors against this.
-        let document_url = self.owner_document().url().get_arc();
+        let document = self.owner_document();
+        let document_url = document.url().get_arc();
 
         // If there are any duplicate ids, their targets may need to be updated in the id map before
         // layout runs, so that the map can gather their elements in DOM order.
-        self.owner_document()
-            .id_map()
-            .resolve_all(cx.no_gc(), self.owner_doc().upcast());
+        document.id_map().resolve_all(cx.no_gc(), document.upcast());
 
         let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
         let matching_elements = with_layout_state(|| {
@@ -1743,7 +1742,7 @@ impl Node {
 
         // NodeList::new_simple_list immediately collects the iterator, so we're not leaking LayoutDom
         // elements here.
-        Ok(NodeList::new_simple_list(cx, &self.owner_window(), iter))
+        Ok(NodeList::new_simple_list(cx, document.window(), iter))
     }
 
     pub(crate) fn ancestors(&self) -> impl Iterator<Item = DomRoot<Node>> + use<> {
@@ -1931,7 +1930,7 @@ impl Node {
     #[cfg(feature = "devtools")]
     pub(crate) fn summarize(&self, cx: &mut JSContext) -> devtools_traits::NodeInfo {
         use crate::conversions::Convert;
-        use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+        use crate::dom::bindings::codegen::Bindings::CSSStylePropertiesBinding::CSSStylePropertiesMethods;
         let USVString(base_uri) = self.BaseURI();
         let node_type = self.NodeType();
         let pipeline = self.owner_window().pipeline_id();
@@ -1962,7 +1961,7 @@ impl Node {
         let element = self.downcast::<Element>();
         let display = element
             .map(|elem| window.GetComputedStyle(cx, elem, None))
-            .map(|style| style.Display().into());
+            .map(|style| style.Display(cx.no_gc()).into());
 
         // It is not entirely clear when this should be set to false.
         // Firefox considers nodes with "display: contents" to be displayed.
@@ -2458,7 +2457,7 @@ impl Node {
         }
 
         // Step 3. Let target be the result of running node's get the commandfor-associated element.
-        let target = button.command_for_element(cx);
+        let target = button.GetCommandForElement(cx);
 
         // Step 4. If target is null, then return node's popover target element.
         let Some(target) = target else {

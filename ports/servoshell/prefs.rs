@@ -46,11 +46,13 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_storage_manager_api_enabled",
     "dom_webgl2_enabled",
     "dom_webgpu_enabled",
+    "layout_css_aspect_ratio_enabled",
     "layout_css_backdrop_filter_enabled",
     "layout_css_columns_enabled",
     "layout_css_container_queries_enabled",
     "layout_css_ellipse_corners_enabled",
     "layout_css_font_variations_enabled",
+    "layout_css_writing_mode_enabled",
 ];
 
 #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
@@ -206,6 +208,8 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
     for pref_file_path in prefs_files.iter() {
         apply_preferences(&mut preferences, read_prefs_file(pref_file_path))
     }
+
+    preferences.embedder_name = "servoshell".into();
 
     preferences
 }
