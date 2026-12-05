@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::default::Default;
+use std::mem;
 use std::ops::Deref;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -222,8 +223,8 @@ use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
-use crate::dom::window::Window;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
+use crate::dom::window::{PerformReflow, Window};
 use crate::dom::windowproxy::WindowProxy;
 use crate::dom::xpathevaluator::XPathEvaluator;
 use crate::dom::xpathexpression::XPathExpression;
@@ -305,6 +306,8 @@ struct LCPCandidateAndElement {
     candidate: LCPCandidate,
 }
 
+impl js::gc::Rootable for LCPCandidateAndElement {}
+
 /// A Container Timing update paired with its resolved elements, parked until paint
 /// reports the time at which the frame carrying it was composited.
 ///
@@ -312,12 +315,14 @@ struct LCPCandidateAndElement {
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ContainerTimingRecordAndElements {
-    identifier: DOMString,
+    identifier: RefCell<String>,
     root_element: Dom<Element>,
     last_painted_element: Option<Dom<Element>>,
     #[no_trace]
     record: ContainerTimingRecord,
 }
+
+impl js::gc::Rootable for ContainerTimingRecordAndElements {}
 
 impl RefreshRedirectDue {
     /// Step 13 of <https://html.spec.whatwg.org/multipage/#shared-declarative-refresh-steps>
@@ -486,6 +491,7 @@ pub(crate) struct Document {
     scripts: MutNullableDom<HTMLCollection>,
     anchors: MutNullableDom<HTMLCollection>,
     applets: MutNullableDom<HTMLCollection>,
+    children: MutNullableDom<HTMLCollection>,
     /// Information about the `<iframes>` in this [`Document`].
     iframes: IFrameCollection,
     /// Shared locks used for style attributes, author-origin stylesheets, and user and
@@ -937,6 +943,9 @@ impl Document {
 
     fn document_element_changed(&self) {
         if self.GetDocumentElement().is_some() {
+            // The document element was inserted or replaced. Schedule a restyle so
+            // that the new contents are rendered.
+            self.add_restyle_reason(RestyleReason::DOMChanged);
             // This ensures that if the document element is removed in the future, it
             // will trigger a new empty display list.
             self.root_removal_noted.set(false);
@@ -1378,7 +1387,9 @@ impl Document {
     pub(crate) fn set_quirks_mode(&self, new_mode: QuirksMode) {
         let old_mode = self.quirks_mode.replace(new_mode);
 
-        if old_mode != new_mode {
+        // Only pass the quirks mode on to layout when we are dealing with the `Window`'s
+        // main `Document`, not those created with other DOM APIs.
+        if old_mode != new_mode && self.has_browsing_context() {
             self.window.layout_mut().set_quirks_mode(new_mode);
         }
     }
@@ -2361,7 +2372,8 @@ impl Document {
                 // We finished loading the page, so if the `Window` is still waiting for
                 // the first layout, allow it.
                 if self.has_browsing_context && self.is_fully_active() {
-                    self.window().allow_layout_if_necessary(cx);
+                    self.window()
+                        .allow_layout_if_necessary(cx, PerformReflow::Yes);
                 }
 
                 // Deferred scripts have to wait for page to finish loading,
@@ -2422,7 +2434,11 @@ impl Document {
             let (chan, port) = generic_channel::channel().expect("Failed to create IPC channel!");
             let msg = EmbedderMsg::AllowUnload(self.webview_id(), chan);
             self.send_to_embedder(msg);
-            can_unload = port.recv().unwrap() == AllowOrDeny::Allow;
+            // This can be Err when the window is closing as a result of exiting a pipeline.
+            can_unload = port
+                .recv()
+                .ok()
+                .is_none_or(|allowed| allowed == AllowOrDeny::Allow);
         }
         // Step 9
         if !recursive_flag {
@@ -2525,7 +2541,7 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#completely-finish-loading>
-    fn completely_finish_loading(&self) {
+    pub(crate) fn completely_finish_loading(&self) {
         // Step 1. Assert: document's browsing context is non-null.
         // TODO: Adding this assert fails a lot of tests
 
@@ -2660,7 +2676,7 @@ impl Document {
                 document.completely_finish_loading();
 
                 // Step 9.13. Queue the navigation timing entry for the Document.
-                // TODO
+                document.global().performance(cx).queue_navigation_entry();
 
                 if let Some(fragment) = document.url().fragment() {
                     document.scroll_to_the_fragment(cx, fragment);
@@ -2700,6 +2716,12 @@ impl Document {
             self.current_the_end_loading_phase
                 .set(TheEndLoadingPhase::ProcessingDeferredScripts);
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#ready-for-post-load-tasks>
+    pub(crate) fn mark_ready_for_post_load_tasks(&self) {
+        self.current_the_end_loading_phase
+            .set(TheEndLoadingPhase::Done);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script>
@@ -3131,7 +3153,8 @@ impl Document {
                 }));
         }
 
-        self.window().allow_layout_if_necessary(cx);
+        self.window()
+            .allow_layout_if_necessary(cx, PerformReflow::No);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#abort-a-document-and-its-descendants>
@@ -3173,7 +3196,10 @@ impl Document {
 
     pub(crate) fn notify_constellation_that_load_finished(&self, aborted: bool) {
         self.window()
-            .send_to_constellation(ScriptToConstellationMessage::LoadFinished { aborted });
+            .send_to_constellation(ScriptToConstellationMessage::LoadFinished {
+                aborted,
+                initial_about_blank: self.is_initial_about_blank.get(),
+            });
     }
 
     pub(crate) fn set_current_parser(&self, script: Option<&ServoParser>, reason: SetParserReason) {
@@ -3390,6 +3416,9 @@ impl Document {
             return true;
         }
         if self.has_pending_scroll_events() {
+            return true;
+        }
+        if self.overlay_handler().has_pending_fullscreen_events() {
             return true;
         }
         if self.window().has_unhandled_resize_event() {
@@ -3868,14 +3897,14 @@ impl Document {
     pub(crate) fn store_container_timing_record(
         &self,
         record: ContainerTimingRecord,
-        identifier: DOMString,
+        identifier: String,
         root_element: &Element,
         last_painted_element: Option<&Element>,
     ) {
         self.container_timing_records.borrow_mut().insert(
             record.id,
             ContainerTimingRecordAndElements {
-                identifier,
+                identifier: RefCell::new(identifier),
                 root_element: Dom::from_ref(root_element),
                 last_painted_element: last_painted_element.map(Dom::from_ref),
                 record,
@@ -3885,7 +3914,6 @@ impl Document {
 
     /// Build the `PerformanceContainerTiming` entries for the Container Timing updates
     /// that were presented in the frame composited at `paint_time`.
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn container_timing_entries(
         &self,
         cx: &mut JSContext,
@@ -3894,10 +3922,13 @@ impl Document {
     ) -> Vec<DomRoot<PerformanceEntry>> {
         ids.into_iter()
             .filter_map(|id| {
-                let stored = self
+                rooted!(&in(cx) let stored = self
                     .container_timing_records
                     .safe_borrow_mut(cx)
-                    .remove(&id)?;
+                    .remove(&id));
+                let Some(stored) = &*stored else {
+                    return None;
+                };
                 // The first frame that painted anything for this container fixes its
                 // `firstRenderTime`; every later update to the same container carries
                 // that same value forward.
@@ -3906,11 +3937,12 @@ impl Document {
                     .safe_borrow_mut(cx)
                     .entry(stored.record.root_element)
                     .or_insert(paint_time);
+                let identifier = mem::take(&mut *stored.identifier.borrow_mut());
                 Some(DomRoot::upcast::<PerformanceEntry>(
                     PerformanceContainerTiming::new(
                         cx,
                         self.window.as_global_scope(),
-                        stored.identifier,
+                        identifier.into(),
                         stored.record.intersection_rect,
                         stored.record.size,
                         first_render_time,
@@ -3923,7 +3955,6 @@ impl Document {
             .collect()
     }
 
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn handle_paint_metric(&self, cx: &mut JSContext, event: PaintMetricEvent) {
         let metrics = self.interactive_time.borrow();
         let entry = match event {
@@ -3949,7 +3980,8 @@ impl Document {
                 ))
             },
             PaintMetricEvent::LargestContentfulPaint(paint_timing_info, id) => {
-                let Some(stored_candidate) = self.lcp_candidates.borrow_mut().remove(&id) else {
+                rooted!(&in(cx) let stored_candidate = self.lcp_candidates.borrow_mut().remove(&id));
+                let Some(stored_candidate) = &*stored_candidate else {
                     warn!("Received LCP paint metric for unknown candidate: {id:?}");
                     return;
                 };
@@ -4409,6 +4441,7 @@ impl Document {
             scripts: Default::default(),
             anchors: Default::default(),
             applets: Default::default(),
+            children: Default::default(),
             iframes: IFrameCollection::new(),
             shared_style_locks,
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
@@ -4801,7 +4834,10 @@ impl Document {
                 .and_then(|resource_fetch_timing| match name {
                     "redirectStart" => resource_fetch_timing.redirect_start,
                     "redirectEnd" => resource_fetch_timing.redirect_end,
-                    "secureConnectionStart" => resource_fetch_timing.secure_connection_start,
+                    "secureConnectionStart" => resource_fetch_timing
+                        .final_connection_timing_info
+                        .as_ref()
+                        .and_then(|info| info.secure_connection_start_time),
                     "responseEnd" => resource_fetch_timing.response_end,
                     _ => None,
                 }),
@@ -5617,9 +5653,13 @@ impl Document {
             .unwrap_or_else(|| self.creation_sandboxing_flag_set())
     }
 
-    pub(crate) fn viewport_scrolling_box(&self, flags: ScrollContainerQueryFlags) -> ScrollingBox {
+    pub(crate) fn viewport_scrolling_box(
+        &self,
+        cx: &mut JSContext,
+        flags: ScrollContainerQueryFlags,
+    ) -> ScrollingBox {
         self.window()
-            .scrolling_box_query(None, flags)
+            .scrolling_box_query(cx, None, flags)
             .expect("We should always have a ScrollingBox for the Viewport")
     }
 
@@ -6850,7 +6890,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        HTMLCollection::children(cx, &self.window, self.upcast())
+        self.children
+            .or_init(|| HTMLCollection::children(cx, &self.window, self.upcast()))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
@@ -7484,11 +7525,16 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://fullscreen.spec.whatwg.org/#dom-document-fullscreenenabled>
     fn FullscreenEnabled(&self) -> bool {
-        self.overlay_handler().get_allow_fullscreen()
+        // > The fullscreenEnabled getter steps are to return true if this is allowed to use the
+        // > "fullscreen" feature and fullscreen is supported, and false otherwise.
+        self.overlay_handler().is_allowed_to_use_fullscreen() &&
+            self.overlay_handler().fullscreen_is_supported()
     }
 
     /// <https://fullscreen.spec.whatwg.org/#dom-document-fullscreen>
     fn Fullscreen(&self) -> bool {
+        // > The fullscreen getter steps are to return false if this’s fullscreen element is null,
+        // > and true otherwise.
         self.overlay_handler().fullscreen_element().is_some()
     }
 
@@ -7502,6 +7548,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://fullscreen.spec.whatwg.org/#dom-document-exitfullscreen>
     fn ExitFullscreen(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        // > The exitFullscreen() method steps are to return the result of running exit fullscreen
+        // > on this.
         self.overlay_handler().exit_fullscreen(cx)
     }
 

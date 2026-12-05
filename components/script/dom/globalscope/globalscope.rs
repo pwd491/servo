@@ -2021,6 +2021,9 @@ impl GlobalScope {
                 join_handle: Some(join_handle),
                 control_sender,
                 context,
+                shared_worker_control: self
+                    .downcast::<WorkerGlobalScope>()
+                    .and_then(WorkerGlobalScope::shared_worker_control),
             });
     }
 
@@ -2215,6 +2218,10 @@ impl GlobalScope {
             webview_id: self.webview_id().unwrap_or(TEST_WEBVIEW_ID),
             pipeline_id: self.pipeline_id(),
         }
+    }
+
+    pub(crate) fn script_to_constellation_sender(&self) -> ScriptToConstellationSender {
+        self.script_to_constellation_sender.clone()
     }
 
     pub(crate) fn script_to_embedder_chan(&self) -> &ScriptToEmbedderChan {

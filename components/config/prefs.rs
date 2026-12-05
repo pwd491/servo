@@ -49,6 +49,10 @@ pub fn set(preferences: Preferences) {
     // Map between Stylo preference names and Servo preference names.
     stylo_static_prefs::set_pref!("layout.threads", preferences.layout_threads as i32);
     stylo_static_prefs::set_pref!(
+        "layout.css.anchor-positioning.enabled",
+        preferences.layout_css_anchor_positioning_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.backdrop-filter.enabled",
         preferences.layout_css_backdrop_filter_enabled
     );
@@ -73,7 +77,19 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_webkit_text_fill_color_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.text-combine-upright.enabled",
+        preferences.layout_css_writing_mode_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.writing-mode.enabled",
+        preferences.layout_css_writing_mode_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.writing-mode.sideways.enabled",
+        preferences.layout_css_writing_mode_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.writing-mode.text-orientation.enabled",
         preferences.layout_css_writing_mode_enabled
     );
 
@@ -218,6 +234,8 @@ pub struct Preferences {
     pub dom_sharedworker_enabled: bool,
     pub dom_servo_helpers_enabled: bool,
     pub dom_servoparser_async_html_tokenizer_enabled: bool,
+    // feature: Web Speech API | #38270 | Web/API/Web_Speech_API
+    pub dom_speech_synthesis_enabled: bool,
     pub dom_testbinding_enabled: bool,
     pub dom_testbinding_prefcontrolled_enabled: bool,
     pub dom_testbinding_prefcontrolled2_enabled: bool,
@@ -266,6 +284,8 @@ pub struct Preferences {
     /// <https://drafts.csswg.org/cssom-view/#the-visualviewport-interface>
     // feature: VisualViewport | #41341 | Web/API/VisualViewport
     pub dom_visual_viewport_enabled: bool,
+    /// The name of the embedder product.
+    pub embedder_name: String,
     /// True to compile all WebRender shaders when Servo initializes. This is mostly
     /// useful when modifying the shaders, to ensure they all compile after each change is
     /// made.
@@ -323,6 +343,10 @@ pub struct Preferences {
     // feature: Largest Contentful Paint | #42000 | Web/API/LargestContentfulPaint
     pub largest_contentful_paint_enabled: bool,
     pub layout_animations_test_enabled: bool,
+    // feature: CSS Anchor Positioning | #50272 | Web/CSS/Guides/Anchor_positioning
+    pub layout_css_anchor_positioning_enabled: bool,
+    /// Enable support for `aspect-ratio` on non-replaced boxes.
+    pub layout_css_aspect_ratio_enabled: bool,
     pub layout_css_backdrop_filter_enabled: bool,
     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
     pub layout_css_columns_enabled: bool,
@@ -492,6 +516,7 @@ impl Preferences {
             dom_sharedworker_enabled: true,
             dom_servo_helpers_enabled: false,
             dom_servoparser_async_html_tokenizer_enabled: false,
+            dom_speech_synthesis_enabled: false,
             dom_testbinding_enabled: false,
             dom_testbinding_prefcontrolled2_enabled: false,
             dom_testbinding_prefcontrolled_enabled: false,
@@ -584,6 +609,8 @@ impl Preferences {
             container_timing_enabled: false,
             largest_contentful_paint_enabled: false,
             layout_animations_test_enabled: false,
+            layout_css_anchor_positioning_enabled: false,
+            layout_css_aspect_ratio_enabled: false,
             layout_css_backdrop_filter_enabled: false,
             layout_css_columns_enabled: false,
             layout_css_container_queries_enabled: false,
@@ -628,6 +655,7 @@ impl Preferences {
             user_agent: String::new(),
             viewport_meta_enabled: false,
             expose_servointernals_globally: false,
+            embedder_name: String::new(),
         }
     }
 
@@ -658,6 +686,8 @@ impl Default for Preferences {
         if let Ok(no_proxy) = std::env::var("no_proxy").or_else(|_| std::env::var("NO_PROXY")) {
             preferences.network_http_no_proxy = no_proxy
         }
+
+        preferences.embedder_name = "unknown-servo-embedder".into();
 
         preferences
     }

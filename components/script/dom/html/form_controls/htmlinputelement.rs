@@ -4,10 +4,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::ptr;
+use std::rc::Rc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use dom_struct::dom_struct;
-use embedder_traits::{EmbedderControlRequest, InputMethodRequest, RgbColor, SelectedFile};
+use embedder_traits::{
+    EmbedderControlRequest, InputMethodRequest, InputMethodType, RgbColor, SelectedFile,
+};
 use encoding_rs::Encoding;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
@@ -39,6 +42,7 @@ use crate::dom::activation::Activatable;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::FileListBinding::FileListMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::codegen::Bindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
@@ -136,6 +140,8 @@ pub(crate) struct HTMLInputElement {
     pending_webdriver_response: RefCell<Option<Box<PendingWebDriverResponse>>>,
     /// <https://html.spec.whatwg.org/multipage/#concept-input-value-dirty-flag>
     value_dirty: Cell<bool>,
+    /// <https://html.spec.whatwg.org/multipage/#concept-fe-value>
+    internal_value: DomRefCell<TracedDOMString>,
     /// <https://html.spec.whatwg.org/multipage/#user-validity>
     user_validity: Cell<bool>,
     changed_by_user_while_focused: Cell<bool>,
@@ -195,6 +201,7 @@ impl HTMLInputElement {
                 },
             )),
             value_dirty: Cell::new(false),
+            internal_value: Default::default(),
             user_validity: Cell::new(false),
             changed_by_user_while_focused: Cell::new(false),
             form_owner: Default::default(),
@@ -212,9 +219,9 @@ impl HTMLInputElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLInputElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLInputElement::new_inherited(
+            Rc::new(HTMLInputElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -402,6 +409,26 @@ impl HTMLInputElement {
                 InputType::Checkbox(_) |
                 InputType::Radio(_) |
                 InputType::File(_)
+        )
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#concept-input-apply>
+    /// These values are taken from the table listed for the "readonly" attribute.
+    fn does_readonly_apply(&self) -> bool {
+        matches!(
+            *self.input_type(),
+            InputType::Text(_) |
+                InputType::Search(_) |
+                InputType::Tel(_) |
+                InputType::Url(_) |
+                InputType::Email(_) |
+                InputType::Password(_) |
+                InputType::Date(_) |
+                InputType::Month(_) |
+                InputType::Week(_) |
+                InputType::Time(_) |
+                InputType::DatetimeLocal(_) |
+                InputType::Number(_)
         )
     }
 
@@ -1013,23 +1040,24 @@ impl HTMLInputElement {
         match self.value_mode() {
             ValueMode::Value => {
                 {
+                    // Step 1. Let oldValue be the element's value.
+                    let old_value = self.internal_value.borrow().clone().root();
+
                     // Step 3. Set the element's dirty value flag to true.
                     self.value_dirty.set(true);
 
+                    // Step 2. Set the element's value to the new value.
                     // Step 4. Invoke the value sanitization algorithm, if the element's type
                     // attribute's current state defines one.
                     self.sanitize_value(&mut value);
-
-                    let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
 
                     // Step 5. If the element's value (after applying the value sanitization algorithm)
                     // is different from oldValue, and the element has a text entry cursor position,
                     // move the text entry cursor position to the end of the text control,
                     // unselecting any selected text and resetting the selection direction to "none".
-                    if text_input.get_content() != value {
-                        // Step 2. Set the element's value to the new value.
+                    if old_value != value {
+                        let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
                         text_input.set_content(value);
-
                         text_input.clear_selection_to_end();
                     }
                 }
@@ -1067,20 +1095,36 @@ impl HTMLInputElement {
         self.update_checkedness(cx, checked, true);
         self.value_changed(cx, changed_by_user);
     }
+
+    pub(crate) fn set_internal_value(&self, value: DOMString) {
+        *self.internal_value.borrow_mut() = value.traced();
+    }
+
+    pub(crate) fn internal_value(&self) -> TracedDOMString {
+        self.internal_value.borrow().clone()
+    }
 }
 
 impl<'dom> LayoutDom<'dom, HTMLInputElement> {
-    /// Textual input, specifically text entry and domain specific input has
-    /// a default preferred size.
+    /// If the input type supports the `size` attribute, returns its value
+    /// parsed as a non-negative integer greater than zero, falling back
+    /// to `DEFAULT_INPUT_SIZE` if necessary. This is used during layout
+    /// to determine the intrinsic inline size of the input.
+    ///
+    /// If the input type doesn't support `size`, this returns None.
     ///
     /// <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
     /// <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
     // FIXME(stevennovaryo): Implement the calculation of default preferred size
     //                       for domain specific input widgets correctly.
-    // FIXME(#4378): Implement the calculation of average character width for
-    //               textual input correctly.
-    pub(crate) fn size_for_layout(self) -> u32 {
-        self.unsafe_get().size.get()
+    pub(crate) fn size_for_layout(self) -> Option<u32> {
+        let element = self.unsafe_get();
+        if !element.is_textual_or_password.get() {
+            return None;
+        }
+        let size = element.size.get();
+        debug_assert!(size > 0, "Size should be positive");
+        Some(size)
     }
 
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
@@ -1088,8 +1132,16 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
         if !element.is_textual_or_password.get() {
             return None;
         }
-        let text_input = element.text_input.borrow_mut();
-        text_input.selection_for_layout
+
+        let selection = element.text_input.borrow().selection_for_layout;
+        selection.map(|selection| {
+            let state = self.upcast::<Element>().get_state_for_layout();
+            if state.contains(ElementState::PLACEHOLDER_SHOWN) {
+                RangeAny::collapsed_at(Utf32CodeUnits(0))
+            } else {
+                selection
+            }
+        })
     }
 
     pub(crate) fn width(self) -> LengthOrPercentageOrAuto {
@@ -1149,6 +1201,10 @@ impl TextControlElement for HTMLInputElement {
                 InputType::Tel(_) |
                 InputType::Password(_)
         )
+    }
+
+    fn has_active_composition(&self) -> bool {
+        self.is_textual_or_password() && self.text_input.borrow().has_active_composition()
     }
 
     // https://html.spec.whatwg.org/multipage/#concept-input-apply
@@ -1223,14 +1279,17 @@ impl TextControlElement for HTMLInputElement {
         self.Value()
     }
 
-    fn read_only_or_disabled(&self) -> bool {
-        self.ReadOnly() || self.Disabled()
+    fn is_read_only_or_disabled(&self) -> bool {
+        self.is_readonly() || self.is_form_element_disabled()
     }
 
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
+        *self.internal_value.safe_borrow_mut(cx.no_gc()) =
+            self.text_input.borrow().get_content().traced();
         self.update_placeholder_shown_state(cx.no_gc());
         self.upcast::<Node>()
             .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
@@ -1241,8 +1300,11 @@ impl TextControlElement for HTMLInputElement {
             KeyReaction::DispatchInput(text, input_type) => {
                 self.queue_input_event(text, input_type);
                 self.value_dirty.set(true);
-                self.update_placeholder_shown_state(cx.no_gc());
-                self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+                self.handle_text_content_changed(cx);
+                self.maybe_update_shared_selection();
+            },
+            KeyReaction::DispatchCompositionEnd(text) => {
+                self.queue_composition_event(atom!("compositionend"), text);
                 self.maybe_update_shared_selection();
             },
             KeyReaction::RedrawSelection => {
@@ -1385,7 +1447,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-input-value>
     fn Value(&self) -> DOMString {
         match self.value_mode() {
-            ValueMode::Value => self.text_input.borrow().get_content(),
+            ValueMode::Value => self.internal_value.borrow().clone().root(),
             ValueMode::Default => self
                 .upcast::<Element>()
                 .get_attribute_string_value(&local_name!("value"))
@@ -1637,6 +1699,21 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-popovertargetaction
     make_setter!(SetPopoverTargetAction, "popovertargetaction");
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popovertargetelement>
+    fn GetPopoverTargetElement(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
+        self.upcast::<Element>()
+            .get_attr_associated_element(cx, &local_name!("popovertarget"))
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-popovertargetelement>
+    fn SetPopoverTargetElement(&self, cx: &mut JSContext, value: Option<&Element>) {
+        self.upcast::<Element>().set_attr_associated_element(
+            cx,
+            &local_name!("popovertarget"),
+            value,
+        )
+    }
 
     /// <https://wicg.github.io/entries-api/#dom-htmlinputelement-webkitdirectory>
     fn Webkitdirectory(&self) -> bool {
@@ -2025,7 +2102,13 @@ impl HTMLInputElement {
             .as_specific()
             .update_checkedness(cx, self, checked, previously_checked);
 
-        self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+        // This explicitly restyles instead of calling `dirty()`. `dirty()` bumps the tree version
+        // which invalidates live collections. Live collections never depend on checkedness,
+        // so this is safe and is very important for performance.
+        if self.upcast::<Node>().is_connected() {
+            self.upcast::<Element>()
+                .restyle(cx.no_gc(), NodeDamage::Other);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#selector-checked>
@@ -2117,7 +2200,13 @@ impl HTMLInputElement {
     pub(crate) fn is_mutable(&self) -> bool {
         // https://html.spec.whatwg.org/multipage/#the-input-element:concept-fe-mutable
         // https://html.spec.whatwg.org/multipage/#the-readonly-attribute:concept-fe-mutable
-        !(self.is_form_element_disabled() || self.ReadOnly())
+        !self.is_read_only_or_disabled()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#concept-input-apply>
+    /// readonly should only apply to specific input types.
+    fn is_readonly(&self) -> bool {
+        self.does_readonly_apply() && self.ReadOnly()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-input-element:concept-form-reset-control>:
@@ -2162,9 +2251,7 @@ impl HTMLInputElement {
         self.value_dirty.set(false);
         self.checked_changed.set(false);
         // Step 2. Set value to empty string.
-        self.text_input
-            .safe_borrow_mut(cx.no_gc())
-            .set_content(DOMString::new());
+        *self.internal_value.safe_borrow_mut(cx.no_gc()) = Default::default();
         // Step 3. Set checkedness based on presence of content attribute.
         self.update_checkedness(cx, self.DefaultChecked(), false);
         // Step 4. Empty selected files
@@ -2177,9 +2264,9 @@ impl HTMLInputElement {
         // Step 5. Invoke the value sanitization algorithm iff the type attribute's
         // current state defines one.
         {
-            let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-            let mut value = text_input.get_content();
+            let mut value = Default::default();
             self.sanitize_value(&mut value);
+            let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
             text_input.set_content(value);
         }
 
@@ -2224,6 +2311,7 @@ impl HTMLInputElement {
     /// <https://html.spec.whatwg.org/multipage/#value-sanitization-algorithm>
     fn sanitize_value(&self, value: &mut DOMString) {
         self.input_type().as_specific().sanitize_value(self, value);
+        *self.internal_value.borrow_mut() = value.clone().traced();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#implicit-submission>
@@ -2324,6 +2412,7 @@ impl HTMLInputElement {
         if self.upcast::<Node>().is_connected() {
             self.input_type().as_specific().update_shadow_tree(cx, self);
         }
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
     /// Fire the events a value change asks for, in spec order.
@@ -2406,21 +2495,31 @@ impl HTMLInputElement {
     }
 
     fn handle_focus_event(&self, cx: &mut JSContext, event: &FocusEvent) {
-        let event_type = event.upcast::<Event>().type_();
-        let document = self.owner_document();
-
         // This hides the control if the input element has lost focus, but doesn't do this for
         // file selection dialogs, which are often modal dialogs that may be represented as
         // separate windows.
+        let event_type = event.upcast::<Event>().type_();
+        let document = self.owner_document();
         if *event_type == *"blur" && !matches!(&*self.input_type(), InputType::File(..)) {
             document
                 .embedder_controls()
                 .hide_embedder_control_for_element(self.upcast());
         } else if *event_type == *"focus" {
             let input_type = &*self.input_type();
-            let Ok(input_method_type) = input_type.try_into() else {
+            let Ok(mut input_method_type) = input_type.try_into() else {
                 return;
             };
+
+            if input_method_type == InputMethodType::Text {
+                input_method_type = match &*self.upcast::<HTMLElement>().InputMode().str() {
+                    "email" => InputMethodType::Email,
+                    "tel" => InputMethodType::Tel,
+                    "url" => InputMethodType::Url,
+                    "numeric" | "decimal" => InputMethodType::Number,
+                    "search" => InputMethodType::Search,
+                    _ => input_method_type,
+                };
+            }
 
             // If there is a Document selection collapse it. This isn't really specified
             // and there are quite a few open specification issues about the interaction
@@ -2459,7 +2558,7 @@ impl HTMLInputElement {
 
     pub(crate) fn disabled_state_changed(&self, cx: &mut JSContext) {
         if self.input_type().is_textual() {
-            let read_write = !(self.ReadOnly() || self.is_form_element_disabled());
+            let read_write = !self.is_read_only_or_disabled();
             self.upcast::<Element>()
                 .set_read_write_state(cx.no_gc(), read_write);
         }
@@ -2508,8 +2607,16 @@ impl VirtualMethods for HTMLInputElement {
                     .perform_validation_and_update(cx, ValidationFlags::all());
             },
             local_name!("size") => {
-                let size = mutation.new_value(attr).map(|value| value.as_uint());
-                self.size.set(size.unwrap_or(DEFAULT_INPUT_SIZE));
+                let new_size = mutation
+                    .new_value(attr)
+                    .map(|value| value.as_uint())
+                    .unwrap_or(DEFAULT_INPUT_SIZE);
+                let old_size = self.size.replace(new_size);
+                if old_size != new_size && self.is_textual_or_password.get() {
+                    // We need to recalculate the intrinsic inline size.
+                    self.upcast::<Node>()
+                        .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+                }
             },
             local_name!("type") => {
                 let element = self.upcast::<Element>();
@@ -2534,7 +2641,7 @@ impl VirtualMethods for HTMLInputElement {
                             .set(self.input_type().is_textual_or_password());
 
                         if self.input_type().is_textual() {
-                            let read_write = !(self.ReadOnly() || self.is_form_element_disabled());
+                            let read_write = !self.is_read_only_or_disabled();
                             element.set_read_write_state(cx.no_gc(), read_write);
                         } else {
                             element.set_read_write_state(cx.no_gc(), false);
@@ -2607,7 +2714,7 @@ impl VirtualMethods for HTMLInputElement {
                             .set(self.input_type().is_textual_or_password());
 
                         let element = self.upcast::<Element>();
-                        let read_write = !(self.ReadOnly() || self.is_form_element_disabled());
+                        let read_write = !self.is_read_only_or_disabled();
                         element.set_read_write_state(cx.no_gc(), read_write);
                     },
                 }
@@ -2622,10 +2729,9 @@ impl VirtualMethods for HTMLInputElement {
                 self.update_checked_state(cx.no_gc());
                 self.update_indeterminate_state(cx.no_gc());
                 self.update_default_state_indirectly(cx.no_gc());
-                if element.focus_state() {
-                    element.set_focusring_state(cx.no_gc(), self.is_textual_or_password());
-                }
+                element.set_focusring_state(cx.no_gc(), element.focus_state());
                 self.update_required_and_optional_state(cx.no_gc());
+                self.maybe_queue_compositionend_event_for_interrupted_composition();
             },
             local_name!("value") if !self.value_dirty.get() => {
                 // This is only run when the `value` or `defaultValue` attribute is set. It
@@ -2639,6 +2745,7 @@ impl VirtualMethods for HTMLInputElement {
                     .safe_borrow_mut(cx.no_gc())
                     .set_content(value);
                 self.update_placeholder_shown_state(cx.no_gc());
+                self.maybe_queue_compositionend_event_for_interrupted_composition();
             },
             local_name!("maxlength") if self.does_minmaxlength_apply() => match *attr.value() {
                 AttrValue::Int(_, value) => {
@@ -2810,6 +2917,7 @@ impl VirtualMethods for HTMLInputElement {
             s.cloning_steps(cx, copy, maybe_doc, clone_children);
         }
         let elem = copy.downcast::<HTMLInputElement>().unwrap();
+        *elem.internal_value.borrow_mut() = self.internal_value.borrow().clone();
         elem.value_dirty.set(self.value_dirty.get());
         elem.update_checkedness(cx, self.Checked(), false);
         elem.checked_changed.set(self.checked_changed.get());
@@ -2886,8 +2994,10 @@ impl Validatable for HTMLInputElement {
         match *self.input_type() {
             InputType::Hidden(_) | InputType::Button(_) | InputType::Reset(_) => false,
             _ => {
-                !(self.is_form_element_disabled() ||
-                    self.ReadOnly() ||
+                // See https://github.com/whatwg/html/issues/8133 why we should
+                // not check whether readonly applies
+                !(self.ReadOnly() ||
+                    self.is_form_element_disabled() ||
                     is_barred_by_datalist_ancestor(no_gc, self.upcast()))
             },
         }

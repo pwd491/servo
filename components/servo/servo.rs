@@ -12,7 +12,7 @@ use accesskit::ActionRequest;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 pub use embedder_traits::*;
 use env_logger::Builder as EnvLoggerBuilder;
-use fonts::SystemFontService;
+use fonts::{SystemFontService, SystemFontServiceProxy};
 #[cfg(all(
     feature = "multiprocess",
     not(target_os = "windows"),
@@ -54,7 +54,9 @@ use script::JSEngineSetup;
 use script::ServiceWorkerManager;
 #[cfg(feature = "multiprocess")]
 use servo_background_hang_monitor::HangMonitorRegister;
-use servo_base::generic_channel::{GenericCallback, GenericSender, RoutedReceiver, SendError};
+#[cfg(feature = "bluetooth")]
+use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericCallback, RoutedReceiver, SendError};
 pub use servo_base::id::WebViewId;
 use servo_base::id::{EMBEDDER_PIPELINE_NAMESPACE_ID, PipelineId, PipelineNamespace};
 #[cfg(feature = "bluetooth")]
@@ -1347,13 +1349,10 @@ fn create_constellation(
 
     let privileged_urls = protocols.privileged_urls();
 
-    let system_font_service = Arc::new(
-        SystemFontService::spawn(
-            paint_proxy.cross_process_paint_api.clone(),
-            mem_profiler_chan.clone(),
-        )
-        .to_proxy(),
-    );
+    let system_font_service = SystemFontServiceProxy::new(&SystemFontService::spawn(
+        paint_proxy.cross_process_paint_api.clone(),
+        mem_profiler_chan.clone(),
+    ));
 
     let initial_state = InitialConstellationState {
         paint_proxy,
@@ -1499,6 +1498,16 @@ pub fn run_content_process(token: String) {
         },
         UnprivilegedContent::ServiceWorker(content) => {
             content.start::<ServiceWorkerManager>();
+        },
+        UnprivilegedContent::SharedWorker(content) => {
+            media_platform::init();
+            content
+                .start::<script::ScriptThread>(Arc::new(ImageCacheFactoryImpl::new(
+                    resources::read_bytes(resources::Resource::BrokenImageIcon),
+                )))
+                .join()
+                .expect("Failed to join on the shared worker manager thread.");
+            FetchThread::exit();
         },
     }
 }
