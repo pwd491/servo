@@ -168,7 +168,7 @@ pub(crate) fn prepare_workerscope_init(
         inherited_upgrade_insecure_navigations_set: global
             .upgrade_insecure_navigations_set()
             .clone(),
-        unminify_js: global.unminify_js(),
+        unminify_js: global.unminify_javascript(),
         #[cfg(feature = "webgl")]
         webgl_chan,
         online: global.online(),
@@ -326,6 +326,10 @@ pub(crate) struct WorkerGlobalScope {
 
     #[no_trace]
     worker_id: WorkerId,
+    /// A handle for communicating messages to the WebGL thread, if available.
+    #[no_trace]
+    #[cfg(feature = "webgl")]
+    webgl_chan: Option<WebGLChan>,
     #[no_trace]
     #[ignore_malloc_size_of = "Shared worker execution control"]
     shared_worker_control: DomRefCell<Option<SharedWorkerContext>>,
@@ -458,6 +462,8 @@ impl WorkerGlobalScope {
             ),
             caches: Default::default(),
             worker_id: init.worker_id,
+            #[cfg(feature = "webgl")]
+            webgl_chan: init.webgl_chan,
             shared_worker_control: Default::default(),
             worker_name: worker_name.traced(),
             worker_type,
@@ -499,6 +505,11 @@ impl WorkerGlobalScope {
 
     pub(crate) fn online(&self) -> bool {
         self.online.get()
+    }
+
+    #[cfg(feature = "webgl")]
+    pub(crate) fn webgl_chan(&self) -> Option<WebGLChan> {
+        self.webgl_chan.clone()
     }
 
     pub(crate) fn module_map(

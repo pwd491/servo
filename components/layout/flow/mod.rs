@@ -492,7 +492,9 @@ impl OutsideMarker {
         node: &ServoLayoutNode,
         new_style: &ServoArc<ComputedValues>,
     ) {
-        self.list_item_style = node.parent_style(context);
+        self.list_item_style = node
+            .parent_style(context)
+            .expect("::marker must have an originatign element");
         self.context.repair_style(context, node, new_style);
     }
 }
@@ -654,7 +656,7 @@ impl BlockFormattingContext {
             );
             let align_fragment = PositioningFragment::new_anonymous(
                 base.style.clone(),
-                align_fragment_size.to_physical_size(containing_block.style.writing_mode),
+                align_fragment_size,
                 std::mem::take(&mut flow_layout.fragments),
                 false, /* is_line_box */
             );
@@ -2457,6 +2459,7 @@ impl<'container> PlacementState<'container> {
                     self.current_block_direction_position + self.current_margin.solve();
                 fragment.logical_rect = sequential_layout_state.place_float_fragment(
                     box_fragment,
+                    &fragment.logical_rect,
                     self.containing_block,
                     self.start_margin,
                     block_offset_from_containing_block_top,
