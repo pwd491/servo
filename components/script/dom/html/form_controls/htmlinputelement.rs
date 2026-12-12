@@ -24,6 +24,7 @@ use js::rust::{HandleObject, MutableHandleObject, MutableHandleValue};
 use num_traits::ToPrimitive;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
+use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::{TracedDOMString, parse_floating_point_number};
 use script_bindings::traits::DomEventTrait;
 use servo_base::generic_channel::GenericSender;
@@ -82,7 +83,7 @@ use crate::dom::nodelist::NodeList;
 use crate::dom::text_input::EmbedderClipboardProvider;
 use crate::dom::types::{FocusEvent, InputEvent};
 use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
-use crate::dom::validitystate::{ValidationFlags, ValidityState};
+use crate::dom::validitystate::{ValidationFlags, ValidityState, ValidityStateData};
 use crate::realms::enter_auto_realm;
 
 #[derive(Debug, PartialEq)]
@@ -135,7 +136,7 @@ pub(crate) struct HTMLInputElement {
     text_input: AtomicRefCell<TextInput<EmbedderClipboardProvider>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
-    validity_state: MutNullableDom<ValidityState>,
+    validity_state: ValidityStateData,
     #[no_trace]
     pending_webdriver_response: RefCell<Option<Box<PendingWebDriverResponse>>>,
     /// <https://html.spec.whatwg.org/multipage/#concept-input-value-dirty-flag>
@@ -859,7 +860,7 @@ impl HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-bad-input>
     fn suffers_from_bad_input(&self, value: &DOMString) -> bool {
-        if value.is_empty() {
+        if self.original_user_input().is_empty() {
             return false;
         }
 
@@ -1055,9 +1056,10 @@ impl HTMLInputElement {
                     // is different from oldValue, and the element has a text entry cursor position,
                     // move the text entry cursor position to the end of the text control,
                     // unselecting any selected text and resetting the selection direction to "none".
-                    if old_value != value {
-                        let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-                        text_input.set_content(value);
+                    let is_different = old_value != value;
+                    let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
+                    text_input.set_content(value);
+                    if is_different {
                         text_input.clear_selection_to_end();
                     }
                 }
@@ -1102,6 +1104,10 @@ impl HTMLInputElement {
 
     pub(crate) fn internal_value(&self) -> TracedDOMString {
         self.internal_value.borrow().clone()
+    }
+
+    pub(crate) fn original_user_input(&self) -> DOMString {
+        self.text_input.borrow().get_content()
     }
 }
 
@@ -1215,7 +1221,7 @@ impl TextControlElement for HTMLInputElement {
     // Types omitted which could theoretically be included if they were
     // rendered as a text control: file
     fn has_selectable_text(&self) -> bool {
-        self.is_textual_or_password() && !self.text_input.borrow().get_content().is_empty()
+        self.is_textual_or_password() && !self.original_user_input().is_empty()
     }
 
     fn has_uncollapsed_selection(&self) -> bool {
@@ -1276,7 +1282,7 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn value_text(&self) -> DOMString {
-        self.Value()
+        self.original_user_input()
     }
 
     fn is_read_only_or_disabled(&self) -> bool {
@@ -1284,8 +1290,9 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
-        *self.internal_value.safe_borrow_mut(cx.no_gc()) =
-            self.text_input.borrow().get_content().traced();
+        let mut value = self.original_user_input();
+        self.sanitize_value(&mut value);
+        self.update_related_validity_states(cx);
         self.update_placeholder_shown_state(cx.no_gc());
         self.upcast::<Node>()
             .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
@@ -1500,6 +1507,9 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-input-valueasdate>
     #[expect(unsafe_code)]
     fn GetValueAsDate(&self, cx: &mut JSContext, mut return_value: MutableHandleObject) {
+        if !self.does_value_as_date_apply() {
+            return;
+        }
         if let Some(date_time) = self
             .input_type()
             .as_specific()
@@ -1888,7 +1898,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
-        self.validity_state(cx).set_custom_error_message(cx, error);
+        self.set_custom_error_message(cx, error);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-showpicker>
@@ -2147,7 +2157,7 @@ impl HTMLInputElement {
 
     /// This updates the default state via the form owner in order to determine if this is the default button.
     fn update_default_state_indirectly(&self, no_gc: &NoGC) {
-        match self.form_owner() {
+        match self.form_owner_unrooted(no_gc) {
             Some(form) => form.invalidate_default_button(no_gc),
             None => self.update_default_state(false, no_gc),
         }
@@ -2397,8 +2407,7 @@ impl HTMLInputElement {
                 perform_radio_group_validation(cx, self, self.radio_group_name().as_ref())
             },
             _ => {
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                self.perform_validation_and_update(cx, ValidationFlags::all());
             },
         }
         self.update_user_valid_state(cx.no_gc());
@@ -2603,8 +2612,7 @@ impl VirtualMethods for HTMLInputElement {
                 self.update_default_state_indirectly(cx.no_gc());
             },
             local_name!("min") | local_name!("max") => {
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                self.perform_validation_and_update(cx, ValidationFlags::all());
             },
             local_name!("size") => {
                 let new_size = mutation
@@ -2724,8 +2732,7 @@ impl VirtualMethods for HTMLInputElement {
                     .as_specific()
                     .update_placeholder_contents(cx, self);
 
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                self.perform_validation_and_update(cx, ValidationFlags::all());
                 self.update_checked_state(cx.no_gc());
                 self.update_indeterminate_state(cx.no_gc());
                 self.update_default_state_indirectly(cx.no_gc());
@@ -2874,8 +2881,7 @@ impl VirtualMethods for HTMLInputElement {
             .as_specific()
             .unbind_from_tree(cx, self, form_owner, context);
 
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.perform_validation_and_update(cx, ValidationFlags::all());
     }
 
     // This represents behavior for which the UIEvents spec and the
@@ -2952,6 +2958,10 @@ impl FormControl for HTMLInputElement {
         self.form_owner.get()
     }
 
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
+    }
+
     fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
         self.input_type().as_specific().form_owner_changed(cx, self);
@@ -2972,16 +2982,8 @@ impl Validatable for HTMLInputElement {
         self.does_value_as_number_apply() && (self.minimum().is_some() || self.maximum().is_some())
     }
 
-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
-        self.validity_state
-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
-    }
-
-    fn satisfies_constraints(&self) -> bool {
-        let Some(validity_state) = self.validity_state.get() else {
-            return true;
-        };
-        validity_state.invalid_flags().is_empty()
+    fn validity_data(&self) -> &ValidityStateData {
+        &self.validity_state
     }
 
     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {
@@ -3137,7 +3139,9 @@ impl Activatable for HTMLInputElement {
 
         // Step 3. If element has a form owner and element's type attribute
         // is not in the Button state, then return.
-        if self.form_owner().is_some() && !matches!(*self.input_type(), InputType::Button(_)) {
+        if self.form_owner_unrooted(cx.no_gc()).is_some() &&
+            !matches!(*self.input_type(), InputType::Button(_))
+        {
             return;
         }
 

@@ -644,8 +644,8 @@ impl WebViewRenderer {
             touch_id,
         } = pending_touch_input_event;
 
-        // A touch is left to the compositor only if neither script nor a user agent widget
-        // process it.
+        // A touch is left to the paint side only if neither script nor a
+        // user agent widget processed it.
         if result.intersects(InputEventResult::DefaultPrevented | InputEventResult::Consumed) {
             debug!(
                 "Touch event {:?} in sequence {:?} prevented or consumed",
@@ -1209,8 +1209,11 @@ impl WebViewRenderer {
         }
     }
 
-    /// Get the transform from page to device pixels of this [`WebViewRenderer`]
-    /// incorporating the device pixel ratio, page zoom, and pinch zoom.
+    /// Get the transform applied for pinch zooming of this [`WebViewRenderer`].
+    pub(crate) fn pinch_zoom_transform(&self) -> LayoutTransform {
+        LayoutTransform::from_untyped(&self.pinch_zoom.transform().to_untyped().to_3d())
+    }
+
     pub(crate) fn root_transform(&self) -> LayoutTransform {
         let pinch_zoom_transform = self.pinch_zoom.transform().to_untyped();
         let device_pixels_per_page_pixel_not_including_pinch_zoom = self
